@@ -36,18 +36,18 @@ const COLOR = {
 
 // Mirrors the built-in defaults in src/main.ts, used for any key the dump lacks.
 const DEFAULTS = {
-  sheet: { width: 48, height: 96, spacing: 0.1 },
+  sheet: { width: 47.8, height: 95.8, spacing: 0.1 },
   nesting: { mode: 'minimize-sheets', corner: 'bottom-left', direction: 'horizontal', minUtilization: 0.85 },
-  scrap: { enabled: true, minScrapEdge: 2, scrapDensity: 'medium', scrapEdgeMargin: 0.25, scrapDiscMargin: 0.25 },
+  scrap: { enabled: true, minScrapEdge: 6, scrapDensity: 'medium', scrapEdgeMargin: 0.1, scrapDiscMargin: 0.1 },
   score: {
-    enabled: true, mode: 'radial',
+    enabled: true, mode: 'web',
     scoreDiscMargin: 0.125, scoreShapeMargin: 0.125, scoreDensity: 'medium', minScoreLength: 0.5,
     smartToggles: { gapMarks: true, diagonalLines: true },
     smartSettings: { gapMaxThreshold: 1.0, gapMarkLengthRatio: 0.5 },
     smartV2Toggles: { bridgeScoring: true, areaSubdivision: true },
     smartV2Settings: { minHandBreakDistance: 0.25, maxBridgeWidth: 2.0, areaSliceMinGap: 1.0 },
     webToggles: { neckScores: true, areaSubdivision: true },
-    webSettings: { minHandBreak: 0.25, maxNeckWidth: 3.0, maxPieceSpan: 12, markFraction: 0.5, maxMarkLength: 1.5, endMargin: 0 },
+    webSettings: { minHandBreak: 1.0, maxNeckWidth: 3.0, maxPieceSpan: 7, markFraction: 0.5, maxMarkLength: 3.0, endMargin: 0.5 },
   },
 };
 

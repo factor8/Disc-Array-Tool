@@ -52,17 +52,17 @@ function init() {
   const scrapConfigEl = document.getElementById('scrap-config')!;
   const scoreConfigEl = document.getElementById('score-config')!;
   const defaultsControlsEl = document.getElementById('defaults-controls')!;
-  const defaultConfig: SheetConfig = { width: 48, height: 96, spacing: 0.1 };
+  const defaultConfig: SheetConfig = { width: 47.8, height: 95.8, spacing: 0.1 };
   const defaultScrapConfig: ScrapConfig = {
     enabled: true,
-    minScrapEdge: 2,
+    minScrapEdge: 6,
     scrapDensity: 'medium',
-    scrapEdgeMargin: 0.25,
-    scrapDiscMargin: 0.25,
+    scrapEdgeMargin: 0.1,
+    scrapDiscMargin: 0.1,
   };
   const defaultScoreConfig: ScoreConfig = {
     enabled: true,
-    mode: 'radial',
+    mode: 'web',
     scoreDiscMargin: 0.125,
     scoreShapeMargin: 0.125,
     scoreDensity: 'medium',
@@ -89,12 +89,12 @@ function init() {
       areaSubdivision: true,
     },
     webSettings: {
-      minHandBreak: 0.25,
+      minHandBreak: 1.0,
       maxNeckWidth: 3.0,
-      maxPieceSpan: 12,
+      maxPieceSpan: 7,
       markFraction: 0.5,
-      maxMarkLength: 1.5,
-      endMargin: 0,
+      maxMarkLength: 3.0,
+      endMargin: 0.5,
     },
   };
 
