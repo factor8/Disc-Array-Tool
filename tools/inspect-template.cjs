@@ -9,15 +9,7 @@
  *   node tools/inspect-template.cjs state.json 5              # all lines of template 5
  *   node tools/inspect-template.cjs state.json 5 0 0 18 18    # only lines touching x<18,y<18 window
  */
-const fs = require('fs');
-const path = require('path');
-
-const BUILD_ROOT = path.join(__dirname, '..', '.render-build');
-fs.writeFileSync(path.join(BUILD_ROOT, 'package.json'), '{ "type": "commonjs" }');
-const { nestDiscs } = require(path.join(BUILD_ROOT, 'core', 'nesting.js'));
-const { generateScrapCuts } = require(path.join(BUILD_ROOT, 'core', 'scrapCuts.js'));
-const { generateScoreLines } = require(path.join(BUILD_ROOT, 'core', 'scoreLines.js'));
-const { parseInches } = require(path.join(BUILD_ROOT, 'utils', 'parsing.js'));
+const { readState, buildResult } = require('./render-sheet.cjs');
 
 const [stateFile, indexArg, wx1, wy1, wx2, wy2] = process.argv.slice(2);
 if (!stateFile || !indexArg) {
@@ -29,22 +21,9 @@ const win = wx1 !== undefined
   ? { x1: Number(wx1), y1: Number(wy1), x2: Number(wx2), y2: Number(wy2) }
   : null;
 
-const dump = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-const get = (key) => JSON.parse(dump[`disc-array-tool-${key}`]);
-
-const specs = [];
-get('discs').forEach((row, i) => {
-  const count = parseInt(row.count, 10);
-  const diameter = parseInches(String(row.diameter ?? ''));
-  if (!count || count < 1 || diameter === null || diameter <= 0) return;
-  const holeText = String(row.hole ?? '').trim().toLowerCase();
-  let centerHole = null;
-  if (holeText && holeText !== 'none' && holeText !== '0') centerHole = parseInches(holeText);
-  specs.push({ id: `row-${i}`, count, diameter, centerHole });
-});
-
-const nesting = get('nesting');
-const result = nestDiscs(specs, get('sheet'), nesting.mode, nesting);
+// Same settings merge and pipeline as the renderer, so a dump that lacks a
+// key (the app is on its defaults) still inspects.
+const result = buildResult(readState(stateFile));
 
 const seen = new Set();
 let sheet = null;
@@ -57,10 +36,6 @@ if (!sheet) {
   console.error(`template ${templateIndex} not found (${seen.size} templates exist)`);
   process.exit(1);
 }
-
-const scrap = get('scrap');
-sheet.scrapCuts = scrap.enabled ? generateScrapCuts(sheet, scrap) : [];
-sheet.scoreLines = generateScoreLines(sheet, get('score'));
 
 const inWindow = (x, y) => !win || (x >= win.x1 && x <= win.x2 && y >= win.y1 && y <= win.y2);
 
@@ -79,5 +54,5 @@ for (const l of sheet.scoreLines) {
   if (!inWindow(l.x1, l.y1) && !inWindow(l.x2, l.y2)) continue;
   const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
   const ang = Math.atan2(l.y2 - l.y1, l.x2 - l.x1) * 180 / Math.PI;
-  console.log(`  (${l.x1.toFixed(2)}, ${l.y1.toFixed(2)})-(${l.x2.toFixed(2)}, ${l.y2.toFixed(2)})  len=${len.toFixed(2)}  ang=${ang.toFixed(0)}`);
+  console.log(`  (${l.x1.toFixed(2)}, ${l.y1.toFixed(2)})-(${l.x2.toFixed(2)}, ${l.y2.toFixed(2)})  len=${len.toFixed(2)}  ang=${ang.toFixed(0)}${l.kind ? `  [${l.kind}]` : ''}`);
 }

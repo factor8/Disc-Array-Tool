@@ -127,6 +127,12 @@ export interface ScoreLine {
   y1: number;
   x2: number;
   y2: number;
+  /**
+   * The feature that produced the line (Negative Space mode only): throat,
+   * chevron, dash, corner, wall, apex, x, grid. Diagnostic only — read by the dev
+   * tools, ignored by preview and export.
+   */
+  kind?: string;
 }
 
 /**

@@ -669,7 +669,7 @@ export function createScoreConfig(
             </label>
           </div>
           <div class="field smart-sub web-neck-sub" style="${!webToggles.neckScores ? 'display:none;' : ''}">
-            <label title="Throats narrower than this snap by hand, so no score is generated">Min Hand-Break Gap (in)</label>
+            <label title="Throats narrower than this snap by hand: they get only a tiny tick (none under 0.2 in)">Min Hand-Break Gap (in)</label>
             <input type="number" id="web-min-hand-break" value="${webSettings.minHandBreak}" step="0.05" min="0" />
           </div>
           <div class="field smart-sub web-neck-sub" style="${!webToggles.neckScores ? 'display:none;' : ''}">

@@ -92,6 +92,27 @@ function toSpecs(rows) {
   return specs;
 }
 
+/**
+ * Nest, then generate scrap and score per template — memoized by templateId
+ * exactly as src/main.ts does, so every sheet of a template shares one result.
+ */
+function buildResult(state, specs = toSpecs(state.discRows)) {
+  const result = nestDiscs(specs, state.sheet, state.nesting.mode, state.nesting);
+  const cache = new Map();
+  for (const sheet of result.sheets) {
+    let cached = cache.get(sheet.templateId);
+    if (!cached) {
+      sheet.scrapCuts = state.scrap.enabled ? generateScrapCuts(sheet, state.scrap) : [];
+      sheet.scoreLines = state.score.enabled ? generateScoreLines(sheet, state.score) : [];
+      cached = { scrapCuts: sheet.scrapCuts, scoreLines: sheet.scoreLines };
+      cache.set(sheet.templateId, cached);
+    }
+    sheet.scrapCuts = cached.scrapCuts;
+    sheet.scoreLines = cached.scoreLines;
+  }
+  return result;
+}
+
 function drawSheet(sheet, pixelsPerInch) {
   const s = pixelsPerInch;
   const cv = new Canvas(sheet.width * s + 4, sheet.height * s + 4, COLOR.background);
@@ -149,20 +170,7 @@ function main() {
     console.log(`discs     ${spec.count} x ${spec.diameter.toFixed(4)}"${spec.centerHole ? ` (hole ${spec.centerHole}")` : ''}`);
   }
 
-  const result = nestDiscs(specs, state.sheet, state.nesting.mode, state.nesting);
-
-  const cache = new Map();
-  for (const sheet of result.sheets) {
-    let cached = cache.get(sheet.templateId);
-    if (!cached) {
-      sheet.scrapCuts = state.scrap.enabled ? generateScrapCuts(sheet, state.scrap) : [];
-      sheet.scoreLines = state.score.enabled ? generateScoreLines(sheet, state.score) : [];
-      cached = { scrapCuts: sheet.scrapCuts, scoreLines: sheet.scoreLines };
-      cache.set(sheet.templateId, cached);
-    }
-    sheet.scrapCuts = cached.scrapCuts;
-    sheet.scoreLines = cached.scoreLines;
-  }
+  const result = buildResult(state, specs);
 
   console.log(`\n${result.totalSheets} sheets, ${result.uniqueTemplates} unique, ${result.unplacedDiscs} unplaced`);
 
@@ -247,4 +255,8 @@ ${rows.join('\n')}
   console.log(`\ncompare page (${withTargets}/${rendered.length} targets present) -> ${file}`);
 }
 
-main();
+// Shared with tools/diff-dxf.cjs, which needs the same state handling and
+// pipeline; running this file directly still renders.
+module.exports = { BUILD_ROOT, readState, toSpecs, buildResult, drawSheet, COLOR };
+
+if (require.main === module) main();

@@ -15,19 +15,32 @@ import { SheetLayout, ScoreConfig, ScoreLine } from './types';
  *   1. Throats — narrow necks of material between two cut edges (disc/disc or
  *      disc/sheet-edge) with a gap between `minHandBreak` and `maxNeckWidth`.
  *      One tick straight across the throat at its thinnest point. Thinner than
- *      `minHandBreak` snaps by hand; wider isn't a throat. Scrap rects spawn
+ *      `minHandBreak` snaps by hand off a tiny tick (1b); wider isn't a throat. Scrap rects spawn
  *      no throats — they are cut fully free and fall out.
+ *
+ *   1b. Close throats — narrower than `minHandBreak` but clearly open (over
+ *      `TINY_THROAT_MIN`): a tiny tick straight across at mark fraction, so
+ *      the neck just breaks. Disc/disc and disc/sheet-edge only, exempt from
+ *      every length floor, and kept out of corridor dedupe.
  *
  *   2. Pinch openings — where two discs all but touch, the pinch itself needs
  *      no score, but the pockets flaring out on either side of it do. Each
- *      pocket that opens toward the sheet edge gets a chevron: vertex at the
- *      edge, a pair of 45° arms reaching back in toward the discs — or a
- *      single dash down the middle where the channel is too tight for arms.
- *      Pockets facing a scrap-rect void get nothing: the void is where they
- *      fall once their neighbours break.
+ *      pocket that opens onto a cut edge (sheet edge or scrap-rect face) gets
+ *      a chevron: a pair of 45° arms reaching back in toward the discs, the V
+ *      slid in from the edge until each arm sits centred on its crossing — or,
+ *      against the sheet edge only, a single dash down the middle where the
+ *      channel is too tight for arms. An arm that would run along the edge (a
+ *      pocket meeting it on a slant) is dropped. A rect face counts only when
+ *      it spans both discs, and any wall only within reach of the pinch.
  *
- *   3. Corner separators — a 45° mark across each sheet corner pocket,
- *      splitting the corner triangle off the rest of the web.
+ *   3. Corner separators — a mark along the bisector of every inside corner
+ *      of the web (sheet corners, rect against edge, rect against rect),
+ *      splitting the corner pocket off the rest of the web. Drawn at 0.7× the
+ *      mark fraction.
+ *
+ *   3b. Wall marks — one short slant on each long run of wall leading away
+ *      from a disc that all but touches it, a little past halfway along,
+ *      leaning back toward the touch. Drawn at 0.6× the mark fraction.
  *
  *   4. Apexes — a disc's closest approach to a sheet edge (gap just past the
  *      throat range) or to a scrap-rect face (any gap past hand-break) gets a
@@ -39,8 +52,12 @@ import { SheetLayout, ScoreConfig, ScoreLine } from './types';
  *      pockets. An enclosed pocket bigger than 1.5× `maxNeckWidth` takes an X
  *      spanning its middle (strokes at mark fraction of the crossing, not
  *      capped like feature ticks); a stretched diamond doubles the short
- *      stroke instead. Open areas over `maxPieceSpan` get divided by long
- *      scores on a rough grid until every piece is hand-sized.
+ *      stroke instead. Open areas over `maxPieceSpan` get divided on a rough
+ *      grid until every piece is hand-sized — modelled as full-length breaks,
+ *      but scored as centred crack starters like any feature mark.
+ *
+ * Every rule here was derived from hand-marked target sheets; see CLAUDE.md
+ * and targets/dec-2026-findings.md before changing one.
  */
 
 // ── Tunables that aren't worth exposing in the UI ──────────────────────
@@ -74,6 +91,15 @@ const MAX_LINES = 600;
 const NECK_SAMPLES = 7;
 /** Marching step for feature ray casts (inches). */
 const CAST_STEP = 0.125;
+/**
+ * Narrowest gap that still gets a close-throat tick. Below it two shapes are
+ * effectively touching — nested at kerf spacing — and the sliver between them
+ * snaps without help. The DXF targets tick every throat from 0.27" up (with
+ * the odd one skipped) and never one at 0.10–0.16"; the user's ruling:
+ * "it's super helpful to have a little tick on those close throats so they
+ * just break".
+ */
+const TINY_THROAT_MIN = 0.2;
 
 interface Pt { x: number; y: number }
 
@@ -153,36 +179,48 @@ function trim(a: Pt, b: Pt, margin: number, minLength: number): ScoreLine | null
 }
 
 /**
- * Emitted length of a mark across a crossing of length `L`: the mark fraction,
- * capped so both ends keep at least `margin` clearance from the cut edges, and
- * never longer than `cap` — a hand mark is a short crack starter of roughly
- * constant length no matter how big the pocket it serves. Taking the shortest
- * lets all three controls act as limits instead of stacking.
+ * End margin actually kept on a crossing of length `L`. A hand mark stops just
+ * shy of the cut edges, not a fixed distance back: applied at full strength,
+ * the end margin erases exactly the marks that matter most — a 1" throat minus
+ * 0.7" per end is no tick at all, and the references tick every one of those
+ * throats.
  */
-function effectiveLength(L: number, f: number, margin: number, cap: number): number {
-  return Math.min(L * f, L - margin * 2, cap);
+function scaledMargin(L: number, margin: number): number {
+  return Math.min(margin, L / 4);
 }
 
-/** The emitted mark for a full crossing `a`–`b`, or null if nothing survives. */
+/**
+ * Emitted length of a mark across a crossing of length `L`: the mark fraction,
+ * capped so both ends keep the (scaled) end margin from the cut edges, and
+ * never longer than `cap` — a hand mark is a short crack starter of roughly
+ * constant length no matter how big the pocket it serves. Taking the shortest
+ * lets all three controls act as limits instead of stacking. Acceptance tests
+ * and `markFrom` both go through here, so a mark is never rejected for being
+ * shorter than the mark it would actually emit.
+ */
+function effectiveLength(L: number, f: number, margin: number, cap: number): number {
+  return Math.min(L * f, L - scaledMargin(L, margin) * 2, cap);
+}
+
+/**
+ * The emitted mark for a full crossing `a`–`b`, centred on it, or null if
+ * nothing survives. `floor` is the shortest mark worth emitting: 0.2" for
+ * ordinary features, lower for close-throat ticks, which are tiny by nature.
+ */
 function markFrom(
   a: Pt,
   b: Pt,
   f: number,
   margin: number,
   cap: number,
-  anchored = false
+  floor = 0.2
 ): ScoreLine | null {
   const L = dist(a, b);
   if (L <= 0) return null;
-  // A hand mark stops just shy of the cut edges, not a fixed distance back.
-  // Applied at full strength, the end margin erases exactly the marks that
-  // matter most — a 1" throat minus 0.7" per end is no tick at all, and the
-  // references tick every one of those throats.
-  const m0 = Math.min(margin, L / 4);
-  const m = effectiveLength(L, f, m0, cap);
-  if (m < 0.2) return null;
-  const t0 = anchored ? m0 / L : 0.5 - m / (2 * L);
-  const t1 = anchored ? (m0 + m) / L : 0.5 + m / (2 * L);
+  const m = effectiveLength(L, f, margin, cap);
+  if (m < floor) return null;
+  const t0 = 0.5 - m / (2 * L);
+  const t1 = 0.5 + m / (2 * L);
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   return {
@@ -204,6 +242,8 @@ interface Cast {
   opening: 'edge' | 'rect' | null;
   /** Inward normal of the opening (undefined when blocked by a disc). */
   normal?: Pt;
+  /** The scrap rect hit, when `opening` is 'rect'. */
+  rect?: Rect;
 }
 
 /** March from `p` along a direction until leaving free material. */
@@ -221,6 +261,7 @@ function castFree(p: Pt, ux: number, uy: number, sheet: SheetLayout, rects: Rect
   const q = { x: p.x + ux * d, y: p.y + uy * d };
   let opening: 'edge' | 'rect' | null = null;
   let normal: Pt | undefined;
+  let hit: Rect | undefined;
   if (q.x < 0) { opening = 'edge'; normal = { x: 1, y: 0 }; }
   else if (q.x > sheet.width) { opening = 'edge'; normal = { x: -1, y: 0 }; }
   else if (q.y < 0) { opening = 'edge'; normal = { x: 0, y: 1 }; }
@@ -238,12 +279,13 @@ function castFree(p: Pt, ux: number, uy: number, sheet: SheetLayout, rects: Rect
         faces.sort((a, b) => a[0] - b[0]);
         opening = 'rect';
         normal = faces[0][1];
+        hit = r;
         break;
       }
     }
   }
 
-  return { end: last, length: dist(p, last), opening, normal };
+  return { end: last, length: dist(p, last), opening, normal, rect: hit };
 }
 
 // ── Step 1: necks ─────────────────────────────────────────────────────
@@ -328,14 +370,16 @@ function collectNecks(sheet: SheetLayout, minGap: number, maxGap: number): Neck[
 // ── Pinch openings ────────────────────────────────────────────────────
 
 interface FeatureMark {
+  /** The full crossing — what the barrier model treats as broken. */
   a: Pt;
   b: Pt;
   /**
-   * Anchor the emitted mark at the `a` end (offset only by the end margin)
-   * instead of centring it on the crossing. Chevron arms use this — centred,
-   * a capped arm floats mid-pocket and the two arms stop reading as a V.
+   * The emitted mark, when the feature places it itself instead of centring
+   * it on the crossing at mark fraction. Chevron arms use this: the two arms
+   * of a V are placed together, so each can't be centred independently.
    */
-  anchored?: boolean;
+  mark?: ScoreLine;
+  kind?: string;
 }
 
 const SIN45 = Math.SQRT1_2;
@@ -359,6 +403,7 @@ function collectPinchMarks(
   rects: Rect[],
   handBreak: number,
   maxDash: number,
+  wallReach: number,
   f: number,
   margin: number,
   cap: number,
@@ -366,47 +411,120 @@ function collectPinchMarks(
 ): FeatureMark[] {
   const marks: FeatureMark[] = [];
 
-  const legsFrom = (P: Pt, vx: number, vy: number) => {
-    const probe = castFree(P, vx, vy, sheet, rects);
-    // Only pockets that open to the sheet edge get pinch marks. A pocket
-    // facing a scrap-rect void gets nothing at all — the void is exactly
-    // where that pocket falls toward once its neighbours break, and the
-    // hand-marked references leave every rect-facing pocket bare.
-    if (probe.opening !== 'edge') return;
+  /**
+   * Slide a chevron in from the edge, as one rigid V, until its arms sit
+   * centred on their crossings. Each arm keeps the length it would have
+   * running from the edge itself, and starts its scaled end margin out from
+   * the shared vertex — the DXF targets drag every V inward like this
+   * (0.35–1.2"), length and angle untouched, leaving the edge-end and
+   * disc-end gaps about equal. The vertex never moves past `maxSlide`, nor
+   * more than half the shorter arm: in a pocket that keeps widening the gaps
+   * never balance, and an unbounded slide would carry the V off its edge.
+   */
+  const placeChevron = (
+    V: Pt,
+    n: Pt,
+    maxSlide: number,
+    arms: { l: Pt; m: number; m0: number }[]
+  ): FeatureMark[] => {
+    const at = (D: number) => {
+      const Vd = { x: V.x + n.x * D, y: V.y + n.y * D };
+      let imbalance = 0;
+      const placed = arms.map(({ l, m, m0 }) => {
+        const back = castFree(Vd, -l.x, -l.y, sheet, rects);
+        const fwd = castFree(Vd, l.x, l.y, sheet, rects);
+        // Edge-end gap minus disc-end gap.
+        imbalance += (back.length + m0) - (fwd.length - m0 - m);
+        return {
+          a: back.end,
+          b: fwd.end,
+          mark: {
+            x1: Vd.x + l.x * m0, y1: Vd.y + l.y * m0,
+            x2: Vd.x + l.x * (m0 + m), y2: Vd.y + l.y * (m0 + m),
+          },
+        };
+      });
+      return { imbalance, placed };
+    };
 
-    // The chevron's vertex sits where the pocket meets the sheet edge, arms
-    // angling back in toward the two discs — it opens away from the edge, so
-    // the wedge between the arms comes off the edge strip first and the two
-    // crescents follow. (Vertex at the pinch pointed the other way and read
-    // wrong to the hand.)
+    let lo = 0;
+    let hi = Math.max(0, Math.min(maxSlide, ...arms.map(a => a.m / 2)));
+    if (at(lo).imbalance >= 0) return at(lo).placed;
+    if (at(hi).imbalance < 0) return at(hi).placed;
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo + hi) / 2;
+      if (at(mid).imbalance < 0) lo = mid;
+      else hi = mid;
+    }
+    return at(lo).placed;
+  };
+
+  const legsFrom = (P: Pt, vx: number, vy: number, pair: SheetLayout['discs']) => {
+    const probe = castFree(P, vx, vy, sheet, rects);
+    // A pocket that runs into another disc is enclosed and belongs to the X
+    // logic.
+    if (probe.opening === null) return;
+    // The wall has to close the pinch's own pocket: no further from the pinch
+    // than the larger disc's radius plus a neck's width (the stand-off at
+    // which corner marks still count a disc as walling a corner). Past that
+    // the probe has tunnelled up a channel between two rows of discs and hit
+    // whatever lies at its far end — on t8, a rect 75" away.
+    if (probe.length > Math.max(...pair.map(d => d.diameter / 2)) + wallReach) return;
+    // A pocket walled off by a scrap rect's face gets its chevron just like
+    // one walled off by the sheet edge — user ruling, Dec 2026: "that
+    // panty-shaped space between two discs, I usually put the chevron,
+    // doesn't matter what kind of edge" (sheet 2 of the DXF pairs). The face
+    // has to be the pocket's wall, though: it must run past both discs, as
+    // the sheet edge does. A small rect that merely sits in the mouth of a
+    // pocket (DXF sheets 4 and 5), or in the hole of a diamond (sheet 2),
+    // leaves the pocket to subdivision, which lays a flat break across it —
+    // the targets keep those.
+    if (probe.opening === 'rect') {
+      const r = probe.rect!;
+      const n0 = probe.normal!;
+      const along = (p: Pt) => (n0.x !== 0 ? p.y : p.x);
+      const [lo, hi] = n0.x !== 0 ? [r.y, r.y + r.h] : [r.x, r.x + r.w];
+      if (!pair.every(c => along(c) >= lo && along(c) <= hi)) return;
+    }
+
+    // The chevron opens away from the edge — vertex toward the edge, arms
+    // angling back in toward the two discs — so the wedge between the arms
+    // comes off the edge strip first and the two crescents follow. (Vertex at
+    // the pinch pointed the other way and read wrong to the hand.)
     const V = probe.end;
+    const n = probe.normal!;
     const bx = -vx;
     const by = -vy;
-    const legs: FeatureMark[] = [];
+    const arms: { l: Pt; m: number; m0: number }[] = [];
     for (const sgn of [1, -1]) {
       // The inward direction rotated by ±45°.
       const lx = (bx - sgn * by) * SIN45;
       const ly = (sgn * bx + by) * SIN45;
+      // An arm within 30° of the edge's own direction scores along the edge
+      // strip instead of across it. A pocket beside a filler disc meets the
+      // edge on a slant, and the DXF targets delete that arm every time while
+      // keeping (or drawing in) its partner across the strip.
+      if (Math.abs(lx * n.x + ly * n.y) < 0.5) continue;
       const cast = castFree(V, lx, ly, sheet, rects);
       // The length cap rejects an arm that tunnels down a long thin strip —
       // a cut nearly parallel to the material it should cross severs nothing.
-      if (cast.length <= maxDash &&
-          effectiveLength(cast.length, f, margin, cap) >= minLen) {
-        legs.push({ a: V, b: cast.end, anchored: true });
+      const m = effectiveLength(cast.length, f, margin, cap);
+      if (cast.length <= maxDash && m >= minLen) {
+        arms.push({ l: { x: lx, y: ly }, m, m0: scaledMargin(cast.length, margin) });
       }
     }
 
-    if (legs.length > 0) {
-      marks.push(...legs);
-    } else if (effectiveLength(probe.length, f, margin, cap) >= minLen && probe.length <= maxDash) {
+    if (arms.length > 0) {
+      marks.push(...placeChevron(V, n, probe.length / 2, arms));
+    } else if (probe.opening === 'edge' && effectiveLength(probe.length, f, margin, cap) >= minLen && probe.length <= maxDash) {
       // Channel too tight for angled legs — one dash down its centre, but
       // only when the channel faces its edge squarely. A dash on a strongly
       // tilted bisector lands at an odd angle near a corner and reads wrong;
       // the capped probe also keeps a chain of tangencies from becoming a
-      // sheet-length line.
-      const n = probe.normal!;
+      // sheet-length line. Sheet edge only: the zoomed t7/t8 targets leave
+      // every channel against a scrap rect bare.
       if (Math.abs(vx * n.x + vy * n.y) >= 0.92) {
-        marks.push({ a: P, b: probe.end });
+        marks.push({ a: P, b: probe.end, kind: 'dash' });
       }
     }
   };
@@ -430,8 +548,8 @@ function collectPinchMarks(
       const P = { x: a.x + ux * (ra + w / 2), y: a.y + uy * (ra + w / 2) };
       if (!isFree(P, sheet, rects)) continue;
 
-      legsFrom(P, -uy, ux);
-      legsFrom(P, uy, -ux);
+      legsFrom(P, -uy, ux, [a, b]);
+      legsFrom(P, uy, -ux, [a, b]);
     }
   }
 
@@ -443,17 +561,28 @@ function collectPinchMarks(
 }
 
 /**
- * A 45° separator across each sheet corner pocket — the mark that lets the
- * corner triangle snap off. Placed halfway between the corner and the nearest
- * disc, perpendicular to the corner bisector. Corners buried in open space
- * (nearest disc further than `maxReach`) are left to area subdivision or the
- * scrap cutter.
+ * A separator along the bisector of every inside corner of the web — the
+ * mark that lets the corner pocket snap off. Inside corners are the sheet's
+ * own corners plus wherever a scrap rect meets the sheet edge or another rect:
+ * the DXF targets mark all three kinds alike, and the grid lines the generator
+ * used to drop into rect corners were most of what got deleted.
+ *
+ * The mark is centred on the bisector's crossing from the corner to the
+ * nearest disc. Corners whose disc sits closer than the minimum leave a pocket
+ * small enough to fall out whole — `sheetMin` for a sheet corner, the larger
+ * `rectMin` where a rect is one of the walls, since that pocket drops into the
+ * rect's void once it is cut free (the DXF targets leave 4.2" rect corners
+ * bare; the t8 image marks a 3.9" sheet corner). Corners further than `maxReach` (or whose
+ * bisector runs past the disc into open ground, or whose disc stands more
+ * than `wallReach` off either wall) are left to area subdivision.
  */
 function collectCornerMarks(
   sheet: SheetLayout,
   rects: Rect[],
-  handBreak: number,
+  sheetMin: number,
+  rectMin: number,
   maxReach: number,
+  wallReach: number,
   f: number,
   margin: number,
   cap: number,
@@ -461,30 +590,193 @@ function collectCornerMarks(
 ): FeatureMark[] {
   const marks: FeatureMark[] = [];
   if (sheet.discs.length === 0) return marks;
+  const W = sheet.width;
+  const H = sheet.height;
 
-  const corners = [
-    { p: { x: 0, y: 0 }, bx: SIN45, by: SIN45 },
-    { p: { x: sheet.width, y: 0 }, bx: -SIN45, by: SIN45 },
-    { p: { x: 0, y: sheet.height }, bx: SIN45, by: -SIN45 },
-    { p: { x: sheet.width, y: sheet.height }, bx: -SIN45, by: -SIN45 },
-  ];
+  // Rects are inset a kerf or so from the sheet edge and from each other; a
+  // seam that thin is closed for corner-finding purposes.
+  const SEAM = 0.35;
+  const PROBE = 0.6;
+  const walled = (p: Pt): boolean =>
+    p.x < 0 || p.y < 0 || p.x > W || p.y > H ||
+    rects.some(r => p.x > r.x - SEAM && p.x < r.x + r.w + SEAM && p.y > r.y - SEAM && p.y < r.y + r.h + SEAM);
+  const snap = (v: number, max: number) => (v <= SEAM ? 0 : v >= max - SEAM ? max : v);
 
-  for (const corner of corners) {
-    let d = Infinity;
-    for (const disc of sheet.discs) {
-      const dd = dist(corner.p, { x: disc.x, y: disc.y }) - disc.diameter / 2;
-      if (dd < d) d = dd;
+  const candidates: Pt[] = [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: 0, y: H }, { x: W, y: H }];
+  for (const r of rects) {
+    for (const x of [r.x, r.x + r.w]) {
+      for (const y of [r.y, r.y + r.h]) {
+        const c = { x: snap(x, W), y: snap(y, H) };
+        if (!candidates.some(o => dist(o, c) < 0.5)) candidates.push(c);
+      }
     }
-    if (!(d > handBreak) || d > maxReach) continue;
+  }
 
-    const M = { x: corner.p.x + corner.bx * (d / 2), y: corner.p.y + corner.by * (d / 2) };
+  for (const c of candidates) {
+    // An inside corner has exactly one open quadrant; its diagonal is the bisector.
+    const open = ([[1, 1], [1, -1], [-1, 1], [-1, -1]] as const)
+      .filter(([qx, qy]) => !walled({ x: c.x + qx * PROBE, y: c.y + qy * PROBE }));
+    if (open.length !== 1) continue;
+    const bx = open[0][0] * SIN45;
+    const by = open[0][1] * SIN45;
+
+    let d = Infinity;
+    let near = sheet.discs[0];
+    for (const disc of sheet.discs) {
+      const dd = dist(c, disc) - disc.diameter / 2;
+      if (dd < d) { d = dd; near = disc; }
+    }
+    const isSheetCorner = (c.x === 0 || c.x === W) && (c.y === 0 || c.y === H);
+    if (!(d > (isSheetCorner ? sheetMin : rectMin)) || d > maxReach) continue;
+    // The disc must close the wedge on both walls — within throat range of
+    // each. A corner whose disc stands well off one wall opens into a bay
+    // (a notch between two rects, say), not a pocket.
+    const r = near.diameter / 2;
+    if (Math.abs(near.x - c.x) - r > wallReach || Math.abs(near.y - c.y) - r > wallReach) continue;
+
+    const M = { x: c.x + bx * (d / 2), y: c.y + by * (d / 2) };
     if (!isFree(M, sheet, rects)) continue;
 
     // Mark along the corner bisector — from the corner in toward the disc.
-    const one = castFree(M, corner.bx, corner.by, sheet, rects);
-    const other = castFree(M, -corner.bx, -corner.by, sheet, rects);
-    if (effectiveLength(dist(one.end, other.end), f, margin, cap) >= minLen) {
-      marks.push({ a: one.end, b: other.end });
+    const one = castFree(M, bx, by, sheet, rects);
+    const other = castFree(M, -bx, -by, sheet, rects);
+    if (one.opening !== null) continue; // bisector misses the disc
+    const L = one.length + other.length;
+    if (L > maxReach) continue;
+    if (effectiveLength(L, f, margin, cap) >= minLen) {
+      marks.push({ a: other.end, b: one.end });
+    }
+  }
+
+  return marks;
+}
+
+/**
+ * Wall marks: shortest wall run (inches, touch point to the run's end) that
+ * takes one. Fitted to the DXF targets, which mark every run from 13.47" up
+ * and split on ~12" ones — sheet 2 marks them, sheet 3 doesn't, and the user
+ * called sheet 2 "probably overkill": they add marks only where the piece
+ * thrown away would be too big. The old t5 image leaves a 13.38" run bare;
+ * the newer DXF targets win that tie.
+ */
+const WALL_RUN_MIN = 13;
+/** Where along the run the wall mark sits, as a share of the run from the touch point. */
+const WALL_STATION = 0.58;
+/** Lean of a wall mark off the wall normal, back toward the touch point. */
+const WALL_LEAN = (25 * Math.PI) / 180;
+/**
+ * Corner and wall marks are drawn shorter than the rest, as a share of Mark
+ * Fraction. Every one the user touched in the DXF pairs came back shorter —
+ * corners at 26–46% of their crossing (median 36%, n=22), wall marks at
+ * 25–42% (median 30%, n=19) — while chevrons, X strokes, throat ticks and
+ * grid lines kept the generator's 50%.
+ */
+const CORNER_FRACTION = 0.7;
+const WALL_FRACTION = 0.6;
+
+/**
+ * One short slanted mark on each long run of wall leading away from a near
+ * touch — a disc all but touching a sheet edge or a scrap-rect face. The strip
+ * between the disc and the wall widens slowly along such a run and would come
+ * away as one long sliver; the DXF targets break it a little past halfway
+ * along, leaning back toward the touch. A run ends where the wall does — a
+ * corner, a rect sitting on the edge, the end of a rect face — or at the
+ * closest approach of any other disc within apex range of the same wall (that
+ * strip has its own narrowest point and its own marks). A run that ends at
+ * another touch is a pocket between two pinches, which chevrons own, and gets
+ * nothing. The mark must cross the touching disc's own strip.
+ */
+function collectWallMarks(
+  sheet: SheetLayout,
+  rects: Rect[],
+  handBreak: number,
+  maxNeck: number,
+  f: number,
+  margin: number,
+  cap: number,
+  minLen: number
+): FeatureMark[] {
+  const marks: FeatureMark[] = [];
+  const W = sheet.width;
+  const H = sheet.height;
+  /** How far in from a wall to test whether something sits on it. */
+  const SEAM = 0.35;
+
+  /** A straight wall: points o + t·s for s in [lo, hi], material on the +n side. */
+  interface Wall { o: Pt; n: Pt; t: Pt; lo: number; hi: number }
+  const walls: Wall[] = [
+    { o: { x: 0, y: 0 }, n: { x: 1, y: 0 }, t: { x: 0, y: 1 }, lo: 0, hi: H },
+    { o: { x: W, y: 0 }, n: { x: -1, y: 0 }, t: { x: 0, y: 1 }, lo: 0, hi: H },
+    { o: { x: 0, y: 0 }, n: { x: 0, y: 1 }, t: { x: 1, y: 0 }, lo: 0, hi: W },
+    { o: { x: 0, y: H }, n: { x: 0, y: -1 }, t: { x: 1, y: 0 }, lo: 0, hi: W },
+  ];
+  for (const r of rects) {
+    walls.push({ o: { x: r.x, y: 0 }, n: { x: -1, y: 0 }, t: { x: 0, y: 1 }, lo: r.y, hi: r.y + r.h });
+    walls.push({ o: { x: r.x + r.w, y: 0 }, n: { x: 1, y: 0 }, t: { x: 0, y: 1 }, lo: r.y, hi: r.y + r.h });
+    walls.push({ o: { x: 0, y: r.y }, n: { x: 0, y: -1 }, t: { x: 1, y: 0 }, lo: r.x, hi: r.x + r.w });
+    walls.push({ o: { x: 0, y: r.y + r.h }, n: { x: 0, y: 1 }, t: { x: 1, y: 0 }, lo: r.x, hi: r.x + r.w });
+  }
+
+  const at = (w: Wall, s: number, off: number): Pt => ({
+    x: w.o.x + w.t.x * s + w.n.x * off,
+    y: w.o.y + w.t.y * s + w.n.y * off,
+  });
+
+  for (const w of walls) {
+    // Every disc's gap to this wall line and the foot of its closest approach.
+    const near = sheet.discs.map(d => ({
+      gap: (d.x - w.o.x) * w.n.x + (d.y - w.o.y) * w.n.y - d.diameter / 2,
+      foot: (d.x - w.o.x) * w.t.x + (d.y - w.o.y) * w.t.y,
+      disc: d,
+    })).filter(e => e.gap >= -0.01 && e.gap <= maxNeck * 1.5 && e.foot >= w.lo && e.foot <= w.hi);
+
+    for (const touch of near) {
+      if (touch.gap > handBreak) continue;
+      for (const dir of [1, -1]) {
+        // Walk the wall away from the touch until it ends or something sits on
+        // it — a rect (raw, not seam-grown, so the run is measured to its face).
+        let end = dir > 0 ? w.hi : w.lo;
+        for (let s = touch.foot + dir * 0.05; dir * (end - s) > 0; s += dir * 0.05) {
+          const p = at(w, s, SEAM + 0.1);
+          if (p.x < 0 || p.y < 0 || p.x > W || p.y > H ||
+              rects.some(r => p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h)) {
+            end = s;
+            break;
+          }
+        }
+        // A disc within apex range of the wall further along ends the run.
+        let betweenTouches = false;
+        for (const other of near) {
+          if (other === touch) continue;
+          const ahead = dir * (other.foot - touch.foot);
+          if (ahead > 0 && ahead < dir * (end - touch.foot)) {
+            end = other.foot;
+            betweenTouches = other.gap <= handBreak;
+          }
+        }
+        if (betweenTouches) continue;
+        const run = Math.abs(end - touch.foot);
+        if (run < WALL_RUN_MIN) continue;
+
+        const s = touch.foot + dir * WALL_STATION * run;
+        const depthCast = castFree(at(w, s, 0.05), w.n.x, w.n.y, sheet, rects);
+        if (depthCast.opening !== null) continue; // no disc across the strip here
+        const td = touch.disc;
+        if (dist(depthCast.end, td) - td.diameter / 2 > 0.25) continue; // another disc's strip
+        const depth = depthCast.length + 0.05;
+        if (depth > maxNeck * 1.5) continue;       // strip has opened into a field
+        const M = at(w, s, depth / 2);
+        if (!isFree(M, sheet, rects)) continue;
+
+        // Off the normal, leaning back toward the touch point.
+        const ux = w.n.x * Math.cos(WALL_LEAN) - dir * w.t.x * Math.sin(WALL_LEAN);
+        const uy = w.n.y * Math.cos(WALL_LEAN) - dir * w.t.y * Math.sin(WALL_LEAN);
+        const a = castFree(M, -ux, -uy, sheet, rects).end;
+        const b = castFree(M, ux, uy, sheet, rects).end;
+        if (effectiveLength(dist(a, b), f, margin, cap) >= minLen) {
+          marks.push({ a, b, kind: 'wall' });
+        }
+      }
     }
   }
 
@@ -1280,7 +1572,7 @@ function subdivide(
           // unlike feature ticks, the references draw them spanning the
           // diamond, not as short crack starters.
           const mark = markFrom({ x: cut.x1, y: cut.y1 }, { x: cut.x2, y: cut.y2 }, f, endMargin, Number.POSITIVE_INFINITY);
-          if (mark) emitted.push(mark);
+          if (mark) emitted.push({ ...mark, kind: 'x' });
         }
       } else {
         // Grid lines belong on genuinely open ground only — a big empty field
@@ -1291,13 +1583,16 @@ function subdivide(
         const bh = info.maxY - info.minY;
         if (Math.min(bw, bh) <= maxPieceSpan) continue;
 
-        // Grid lines stay full-length — they carry the break across open
-        // ground — less the end-margin clearance.
+        // The full line goes into the barrier model — it is where the piece
+        // comes apart — but what gets scored is a crack starter like any
+        // feature mark: mark fraction of the crossing, centred, capped. The
+        // DXF targets cut every grid line they kept back to 30–42% of its
+        // crossing.
         const gridCuts = lineCut(info, grid, sheet, rects, clearance, minLength, endMargin);
         cutLines.push(...gridCuts);
         for (const cut of gridCuts) {
-          const trimmed = trim({ x: cut.x1, y: cut.y1 }, { x: cut.x2, y: cut.y2 }, endMargin, 0);
-          if (trimmed) emitted.push(trimmed);
+          const mark = markFrom({ x: cut.x1, y: cut.y1 }, { x: cut.x2, y: cut.y2 }, f, endMargin, cap);
+          if (mark) emitted.push({ ...mark, kind: 'grid' });
         }
       }
     }
@@ -1357,7 +1652,17 @@ function normalizeAngle(angle: number): number {
 
 // ── Public API ────────────────────────────────────────────────────────
 
-export function generateWebScoreLines(sheet: SheetLayout, config: ScoreConfig): ScoreLine[] {
+/**
+ * Optional sink for the dev tools (tools/diff-dxf.cjs): every mark the
+ * generator considered but did not emit, tagged with why — `too-short` (the
+ * feature's crossing, whose mark came out under the minimum), `boundary`
+ * (lay along the sheet edge) or `dedupe` (lost its corridor to an earlier mark).
+ */
+export interface WebScoreDebug {
+  dropped: (ScoreLine & { reason: 'too-short' | 'boundary' | 'dedupe' })[];
+}
+
+export function generateWebScoreLines(sheet: SheetLayout, config: ScoreConfig, debug?: WebScoreDebug): ScoreLine[] {
   const { webToggles: toggles, webSettings: settings } = config;
   const endMargin = Math.max(0, settings.endMargin);
   const f = Math.min(1, Math.max(0.05, settings.markFraction ?? 0.5));
@@ -1370,20 +1675,30 @@ export function generateWebScoreLines(sheet: SheetLayout, config: ScoreConfig): 
   // the barrier model so subdivision knows the break it starts will complete.
   const emit: ScoreLine[] = [];
   const barriers: ScoreLine[] = [];
-  const feature = (a: Pt, b: Pt, anchored = false) => {
+  const feature = (a: Pt, b: Pt, kind: string, placed?: ScoreLine, frac = f) => {
     barriers.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
-    const mark = markFrom(a, b, f, endMargin, cap, anchored);
-    if (mark) emit.push(mark);
+    const mark = placed ?? markFrom(a, b, frac, endMargin, cap);
+    if (mark) emit.push({ ...mark, kind });
+    else debug?.dropped.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y, kind, reason: 'too-short' });
   };
 
   if (toggles.neckScores) {
     const maxGap = Math.max(handBreak, settings.maxNeckWidth);
     // Throat ticks are exempt from minScoreLength — a throat is short by
     // definition, and its tick is the most valuable mark on the sheet.
-    for (const neck of collectNecks(sheet, handBreak, maxGap)) feature(neck.a, neck.b);
-    for (const m of collectPinchMarks(sheet, rects, handBreak, settings.maxPieceSpan, f, endMargin, cap, minLen)) feature(m.a, m.b, m.anchored);
-    for (const m of collectCornerMarks(sheet, rects, handBreak, settings.maxPieceSpan, f, endMargin, cap, minLen)) feature(m.a, m.b);
-    for (const m of collectApexMarks(sheet, rects, handBreak, settings.maxNeckWidth, f, endMargin, cap, minLen)) feature(m.a, m.b);
+    for (const neck of collectNecks(sheet, handBreak, maxGap)) feature(neck.a, neck.b, 'throat');
+    for (const m of collectPinchMarks(sheet, rects, handBreak, settings.maxPieceSpan, settings.maxNeckWidth, f, endMargin, cap, minLen)) {
+      feature(m.a, m.b, m.kind ?? 'chevron', m.mark);
+    }
+    // A rect-corner pocket breaks out whole until it is the size of a pocket
+    // that earns an X; past half again the piece span any corner is open ground.
+    const rectCornerMin = Math.max(handBreak, settings.maxNeckWidth * 1.5);
+    const cornerMax = settings.maxPieceSpan * 1.5;
+    const fc = f * CORNER_FRACTION;
+    const fw = f * WALL_FRACTION;
+    for (const m of collectCornerMarks(sheet, rects, handBreak, rectCornerMin, cornerMax, settings.maxNeckWidth, fc, endMargin, cap, minLen)) feature(m.a, m.b, 'corner', undefined, fc);
+    for (const m of collectWallMarks(sheet, rects, handBreak, settings.maxNeckWidth, fw, endMargin, cap, minLen)) feature(m.a, m.b, 'wall', undefined, fw);
+    for (const m of collectApexMarks(sheet, rects, handBreak, settings.maxNeckWidth, f, endMargin, cap, minLen)) feature(m.a, m.b, 'apex');
   }
 
   if (toggles.areaSubdivision) {
@@ -1412,5 +1727,26 @@ export function generateWebScoreLines(sheet: SheetLayout, config: ScoreConfig): 
            (m.y1 > sheet.height - eps && m.y2 > sheet.height - eps);
   };
 
-  return dedupe(emit.filter(m => !onBoundary(m)));
+  const inSheet = emit.filter(m => !onBoundary(m));
+  const kept = dedupe(inSheet);
+  if (debug) {
+    const keptSet = new Set(kept);
+    for (const m of emit) {
+      if (onBoundary(m)) debug.dropped.push({ ...m, reason: 'boundary' });
+      else if (!keptSet.has(m)) debug.dropped.push({ ...m, reason: 'dedupe' });
+    }
+  }
+
+  // Close-throat ticks go on last and skip both filters above. A tick across
+  // a 0.3" disc/edge gap sits wholly inside the boundary band, and a mark
+  // that small must neither claim a 2.75" corridor from the marks around it
+  // nor lose its neck to one: it breaks a different thing. No barrier either —
+  // subdivision already treats a throat under hand-break as broken.
+  if (toggles.neckScores && handBreak > TINY_THROAT_MIN) {
+    for (const neck of collectNecks(sheet, TINY_THROAT_MIN, handBreak)) {
+      const mark = markFrom(neck.a, neck.b, f, endMargin, cap, 0.02);
+      if (mark) kept.push({ ...mark, kind: 'throat' });
+    }
+  }
+  return kept;
 }
